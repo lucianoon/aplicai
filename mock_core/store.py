@@ -8,6 +8,7 @@ interface. É isso que o desenho de solução deve mostrar como "integração vi
 from __future__ import annotations
 
 import json
+import math
 import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -157,14 +158,21 @@ class Store:
         """Valores do parcelamento, pela mesma conta do simulador (sem efetivar)."""
         if not 2 <= n_parcelas <= 24:
             raise ValueError("n_parcelas deve estar entre 2 e 24")
-        from copiloto_fatura.tools.simulador import PARAMS, iof, parcela_price
+        from copiloto_fatura.tools.simulador import PARAMS, aplicar_teto, iof, parcela_price
 
         valor = self.em_aberto(cliente_id)  # depois de um pagamento parcial, parcela só o que falta
         total = parcela_price(valor, n_parcelas, PARAMS.taxa_parcelamento_am) * n_parcelas + iof(valor, n_parcelas * 30)
+        parcela = round(total / n_parcelas, 2)
+        # mesmo teto do simulador: juros e encargos não passam de 100% da dívida (Lei 14.690/2023)
+        limite = valor + aplicar_teto(valor, total - valor)
+        if limite < total:
+            # arredonda a parcela para baixo: a soma cobrada também precisa caber no teto
+            parcela = math.floor(round(limite * 100) / n_parcelas) / 100
+            total = parcela * n_parcelas
         return {
             "valor_original": valor,
             "n_parcelas": n_parcelas,
-            "parcela": round(total / n_parcelas, 2),
+            "parcela": parcela,
             "custo_total": round(total, 2),
         }
 

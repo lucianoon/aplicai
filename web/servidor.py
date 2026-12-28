@@ -4,7 +4,8 @@ Endpoints:
 - /                             : Tela principal do Itaú SuperApp (Mobile)
 - /api/contas                   : Lista de contas disponíveis no ambiente
 - /api/conta/{cliente_id}       : Visão consolidada (saldos, fatura, custódia e card da situação do mês)
-- /api/executar/investimento    : Aplicação em CDB com aprovação e autorização assinada
+- /api/cotar/{operacao}         : Cotação assinada (investimento, resgate ou parcelamento), sem movimentar nada
+- /api/executar/investimento    : Aplicação em CDB da cotação aprovada pelo cliente
 - /api/executar/resgate         : Resgate de CDB para conta corrente
 - /api/executar/parcelamento    : Contratação de parcelamento sem rotativo
 - /demo/personas, /demo/reiniciar : Compatibilidade retroativa para suíte de testes
@@ -35,11 +36,11 @@ from fastapi.staticfiles import StaticFiles
 from google.adk.cli.fast_api import get_fast_api_app
 from pydantic import BaseModel
 
-from copiloto_fatura.autorizacao import assinar, cotar
+from copiloto_fatura.autorizacao import VALIDADE_COTACAO_S, aprovar_cotacao, cotar, emitir_cotacao, resumo
 from gestor_caixa.motor_projecao import MotorProjecaoCaixa
 from gestor_caixa.portao_risco import PortaoRisco
 from gestor_caixa.simulador_liquidez import SimuladorLiquidez
-from mock_core.store import STORE
+from mock_core.store import STORE, ClienteNaoEncontrado
 from proativo.gatilho import avaliar
 
 ESTATICOS = Path(__file__).resolve().parent / "static"
@@ -373,51 +374,9 @@ class RequisicaoInvestimento(BaseModel):
     dias_permanencia: int = 30
 
 
-@app.post("/api/executar/investimento")
-def executar_investimento(req: RequisicaoInvestimento) -> dict[str, Any]:
-    """Aplica no CDB com 2-Phase Commit e capability HMAC assinada (Zero-LLM execution)."""
-    args = {"valor": req.valor, "dias_permanencia": req.dias_permanencia}
-    try:
-        # a cotação aplica o portão de risco e o limite do colchão
-        cotacao = cotar(STORE, "aplicar_cdb", req.cliente_id, args)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from None
-    nonce = secrets.token_hex(16)
-    token = assinar(cotacao, nonce)
-    recibo = STORE.executar_autorizada("aplicar_cdb", req.cliente_id, args, token, canal="app_superapp_itoken")
-
-    # Autenticação digital bancária oficial
-    auth_hash = hashlib.sha256(f"{recibo['comprovante_id']}:{nonce}:{time.time()}".encode()).hexdigest()[:24].upper()
-    return {
-        "status": "sucesso",
-        "recibo": recibo,
-        "autenticacao_digital": auth_hash,
-        "saldo_novo": recibo["novo_saldo_conta"],
-        "saldo_investido_novo": recibo["saldo_total_investido"],
-    }
-
-
 class RequisicaoResgate(BaseModel):
     cliente_id: str
     valor: float
-
-
-@app.post("/api/executar/resgate")
-def executar_resgate(req: RequisicaoResgate) -> dict[str, Any]:
-    """Resgata do CDB de Liquidez Diária para a conta corrente."""
-    args = {"valor": req.valor}
-    cotacao = cotar(STORE, "resgatar_cdb", req.cliente_id, args)
-    nonce = secrets.token_hex(16)
-    token = assinar(cotacao, nonce)
-    recibo = STORE.executar_autorizada("resgatar_cdb", req.cliente_id, args, token, canal="app_superapp_itoken")
-    auth_hash = hashlib.sha256(f"{recibo['comprovante_id']}:{nonce}:{time.time()}".encode()).hexdigest()[:24].upper()
-    return {
-        "status": "sucesso",
-        "recibo": recibo,
-        "autenticacao_digital": auth_hash,
-        "saldo_novo": recibo["novo_saldo_conta"],
-        "saldo_investido_novo": recibo["saldo_total_investido"],
-    }
 
 
 class RequisicaoParcelamento(BaseModel):
@@ -425,20 +384,85 @@ class RequisicaoParcelamento(BaseModel):
     n_parcelas: int = 3
 
 
-@app.post("/api/executar/parcelamento")
-def executar_parcelamento(req: RequisicaoParcelamento) -> dict[str, Any]:
-    """Contrata parcelamento planejado de fatura (sem rotativo)."""
-    args = {"n_parcelas": req.n_parcelas}
-    cotacao = cotar(STORE, "parcelar_fatura", req.cliente_id, args)
-    nonce = secrets.token_hex(16)
-    token = assinar(cotacao, nonce)
-    recibo = STORE.executar_autorizada("parcelar_fatura", req.cliente_id, args, token, canal="app_superapp_itoken")
-    auth_hash = hashlib.sha256(f"{recibo['contrato_id']}:{nonce}:{time.time()}".encode()).hexdigest()[:24].upper()
+class RequisicaoExecucao(BaseModel):
+    """O cliente aprova uma cotação: valores e parâmetros vêm dela, não deste pedido."""
+
+    cliente_id: str
+    cotacao_token: str
+
+
+def _cotar(acao: str, cliente_id: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Primeira etapa: calcula e assina a cotação. Não movimenta nada."""
+    try:
+        cotacao = cotar(STORE, acao, cliente_id, args)
+    except ClienteNaoEncontrado:
+        raise HTTPException(status_code=404, detail="cliente não encontrado") from None
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
+    return {
+        "cotacao": cotacao,
+        "resumo": resumo(cotacao),
+        "cotacao_token": emitir_cotacao(cotacao),
+        "validade_s": VALIDADE_COTACAO_S,
+    }
+
+
+def _executar(acao: str, req: RequisicaoExecucao) -> dict[str, Any]:
+    """Segunda etapa: só executa a cotação que o cliente aprovou."""
+    try:
+        args, autorizacao = aprovar_cotacao(req.cotacao_token, acao, req.cliente_id)
+        recibo = STORE.executar_autorizada(acao, req.cliente_id, args, autorizacao, canal="app_superapp_itoken")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
+    if recibo["status"] != "efetivado":
+        raise HTTPException(status_code=409, detail=recibo.get("motivo", "operação recusada"))
+    comprovante = recibo.get("comprovante_id") or recibo["contrato_id"]
+    semente = f"{comprovante}:{secrets.token_hex(16)}:{time.time()}"
     return {
         "status": "sucesso",
         "recibo": recibo,
-        "autenticacao_digital": auth_hash,
+        "autenticacao_digital": hashlib.sha256(semente.encode()).hexdigest()[:24].upper(),
     }
+
+
+def _com_saldos(resposta: dict[str, Any]) -> dict[str, Any]:
+    recibo = resposta["recibo"]
+    return {**resposta, "saldo_novo": recibo["novo_saldo_conta"],
+            "saldo_investido_novo": recibo["saldo_total_investido"]}
+
+
+@app.post("/api/cotar/investimento")
+def cotar_investimento(req: RequisicaoInvestimento) -> dict[str, Any]:
+    """Cota a aplicação no CDB, com o portão de risco e o limite do colchão."""
+    return _cotar("aplicar_cdb", req.cliente_id, {"valor": req.valor, "dias_permanencia": req.dias_permanencia})
+
+
+@app.post("/api/cotar/resgate")
+def cotar_resgate(req: RequisicaoResgate) -> dict[str, Any]:
+    return _cotar("resgatar_cdb", req.cliente_id, {"valor": req.valor})
+
+
+@app.post("/api/cotar/parcelamento")
+def cotar_parcelamento(req: RequisicaoParcelamento) -> dict[str, Any]:
+    return _cotar("parcelar_fatura", req.cliente_id, {"n_parcelas": req.n_parcelas})
+
+
+@app.post("/api/executar/investimento")
+def executar_investimento(req: RequisicaoExecucao) -> dict[str, Any]:
+    """Aplica no CDB a cotação aprovada pelo cliente (Zero-LLM execution)."""
+    return _com_saldos(_executar("aplicar_cdb", req))
+
+
+@app.post("/api/executar/resgate")
+def executar_resgate(req: RequisicaoExecucao) -> dict[str, Any]:
+    """Resgata do CDB de Liquidez Diária para a conta corrente."""
+    return _com_saldos(_executar("resgatar_cdb", req))
+
+
+@app.post("/api/executar/parcelamento")
+def executar_parcelamento(req: RequisicaoExecucao) -> dict[str, Any]:
+    """Contrata parcelamento planejado de fatura (sem rotativo)."""
+    return _executar("parcelar_fatura", req)
 
 
 @app.get("/demo/personas")

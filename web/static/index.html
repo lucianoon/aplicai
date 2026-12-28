@@ -770,12 +770,31 @@ function renderizarExtrato(itens) {
 }
 
 // 4. DISPARAR AÇÃO DO SMART CARD (ABRE ITOKEN)
-function dispararAcaoSmartCard(payload) {
+async function dispararAcaoSmartCard(payload) {
   if (!payload) return;
-  operacaoPendente = payload;
+  operacaoPendente = null;
+  const clienteId = contaAtiva.cliente_id;
+  let cotada = null;
 
   const tabela = $("itoken-tabela-detalhes");
   tabela.innerHTML = "";
+
+  // Cota antes de abrir o modal: o cliente aprova os valores calculados pelo servidor.
+  try {
+    if (payload.tipo === "aplicar_cdb") {
+      cotada = await api("/api/cotar/investimento", {
+        cliente_id: clienteId,
+        valor: payload.valor,
+        dias_permanencia: payload.dias_permanencia || 30
+      });
+    } else if (payload.tipo === "parcelar_fatura") {
+      cotada = await api("/api/cotar/parcelamento", { cliente_id: clienteId, n_parcelas: payload.n_parcelas });
+    }
+  } catch (err) {
+    alert("Não foi possível cotar a operação: " + err.message);
+    return;
+  }
+  if (contaAtiva.cliente_id !== clienteId) return;  // trocou de conta durante a cotação
 
   if (payload.tipo === "aplicar_cdb") {
     $("itoken-subtitulo-op").textContent = "Aplicação em CDB Itaú Liquidez Diária (100% CDI)";
@@ -784,16 +803,17 @@ function dispararAcaoSmartCard(payload) {
       <tr><td>Rentabilidade</td><td>100% do CDI</td></tr>
       <tr><td>Garantia</td><td>FGC até R$ 250.000,00</td></tr>
       <tr><td>Adequação</td><td>Produto conservador, adequado ao seu perfil de investidor</td></tr>
-      <tr><td>Valor a Debitar</td><td>${formatarBRL(payload.valor)}</td></tr>
+      <tr><td>Valor a Debitar</td><td>${formatarBRL(cotada.cotacao.valor)}</td></tr>
+      <tr><td>Rendimento Estimado</td><td>${formatarBRL(cotada.cotacao.rendimento_liquido)} líquidos em ${cotada.cotacao.dias_permanencia} dias</td></tr>
       <tr><td>Carência / Resgate</td><td>Imediata (Liquidez D+0)</td></tr>
     `;
   } else if (payload.tipo === "parcelar_fatura") {
     $("itoken-subtitulo-op").textContent = "Parcelamento Protegido da Fatura sem Rotativo";
     tabela.innerHTML = `
       <tr><td>Contrato</td><td>Parcelamento Planejado</td></tr>
-      <tr><td>Plano</td><td>${payload.n_parcelas} parcelas mensais</td></tr>
-      <tr><td>Taxa Especial</td><td>1,99% a.m. (vs 14,9% rotativo)</td></tr>
-      <tr><td>Economia Projetada</td><td>R$ 375,10 em juros</td></tr>
+      <tr><td>Plano</td><td>${cotada.cotacao.n_parcelas}x de ${formatarBRL(cotada.cotacao.parcela)}</td></tr>
+      <tr><td>Valor Parcelado</td><td>${formatarBRL(cotada.cotacao.fatura)}</td></tr>
+      <tr><td>Custo Total</td><td>${formatarBRL(cotada.cotacao.custo_total)}</td></tr>
     `;
   } else if (payload.tipo === "perfil") {
     abrirDrawerIA();
@@ -808,6 +828,8 @@ function dispararAcaoSmartCard(payload) {
     falarNoDrawer("Gostaria de ver detalhes do meu extrato e fluxo futuro.");
     return;
   }
+
+  operacaoPendente = { tipo: payload.tipo, cliente_id: clienteId, cotacao_token: cotada.cotacao_token };
 
   // Gera código temporal dinâmico
   const codigo = String(Math.floor(100000 + Math.random() * 900000));
@@ -825,9 +847,8 @@ $("btn-itoken-autorizar").onclick = async () => {
     let resposta;
     if (operacaoPendente.tipo === "aplicar_cdb") {
       resposta = await api("/api/executar/investimento", {
-        cliente_id: contaAtiva.cliente_id,
-        valor: operacaoPendente.valor,
-        dias_permanencia: operacaoPendente.dias_permanencia || 30
+        cliente_id: operacaoPendente.cliente_id,
+        cotacao_token: operacaoPendente.cotacao_token
       });
       exibirComprovante("Aplicação Financeira Realizada", `
         <p><b>Produto:</b> CDB Itaú Liquidez Diária (100% CDI)</p>
@@ -839,8 +860,8 @@ $("btn-itoken-autorizar").onclick = async () => {
       `);
     } else if (operacaoPendente.tipo === "parcelar_fatura") {
       resposta = await api("/api/executar/parcelamento", {
-        cliente_id: contaAtiva.cliente_id,
-        n_parcelas: operacaoPendente.n_parcelas
+        cliente_id: operacaoPendente.cliente_id,
+        cotacao_token: operacaoPendente.cotacao_token
       });
       exibirComprovante("Parcelamento de Fatura Contratado", `
         <p><b>Contrato:</b> ${resposta.recibo.contrato_id}</p>

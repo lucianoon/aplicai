@@ -11,6 +11,10 @@ Fluxo (ver ``guardrails.exigir_aprovacao`` e ``mock_core.store.executar_autoriza
    cotação e só então executa. A mesma capacidade repetida devolve o recibo
    original (replay), sem novo débito. Vale para tools diretas e para o MCP.
 
+No app, a cotação vai ao cliente assinada (``emitir_cotacao``, 5 minutos) e volta
+quando ele aprova (``aprovar_cotacao``). A assinatura tem finalidade própria, então
+uma cotação não serve como capacidade: sozinha, não executa nada no core.
+
 O segredo é gerado no host e passado ao processo MCP pelo ambiente
 (``COPILOTO_AUTH_SECRET``). Em produção: chave em Secret Manager/KMS e
 titular vindo da sessão autenticada do canal.
@@ -29,6 +33,7 @@ from datetime import date
 
 SEGREDO = os.getenv("COPILOTO_AUTH_SECRET") or secrets.token_hex(32)
 VALIDADE_CAPACIDADE_S = 60
+VALIDADE_COTACAO_S = 300
 ACOES = ("parcelar_fatura", "pagar_fatura", "aplicar_cdb", "resgatar_cdb")
 
 
@@ -150,3 +155,34 @@ def verificar(token: str | None, acao: str, cliente_id: str, args: dict) -> dict
         return dados
     except (ValueError, TypeError, KeyError):
         raise ValueError("autorização ausente, inválida ou expirada: peça a aprovação do cliente de novo") from None
+
+
+def _assinatura_cotacao(payload: str) -> str:
+    return hmac.new(SEGREDO.encode(), f"cotacao:{payload}".encode(), hashlib.sha256).hexdigest()
+
+
+def emitir_cotacao(cotacao: dict) -> str:
+    """Cotação assinada que o app mostra ao cliente e devolve quando ele aprova."""
+    payload = json.dumps({"cotacao": cotacao, "nonce": secrets.token_hex(16),
+                          "expira": time.time() + VALIDADE_COTACAO_S}, sort_keys=True, ensure_ascii=False)
+    return json.dumps({"payload": payload, "assinatura": _assinatura_cotacao(payload)})
+
+
+def aprovar_cotacao(token: str | None, acao: str, cliente_id: str) -> tuple[dict, str]:
+    """Troca a cotação aprovada pela capacidade de execução.
+
+    Os parâmetros saem da cotação que o cliente viu, não do pedido de execução. O nonce é
+    o mesmo, então aprovar a mesma cotação de novo devolve o recibo original.
+    """
+    try:
+        envelope = json.loads(token or "")
+        payload = envelope["payload"]
+        if not hmac.compare_digest(_assinatura_cotacao(payload), envelope["assinatura"]):
+            raise ValueError
+        dados = json.loads(payload)
+        q = dados["cotacao"]
+        if dados["expira"] < time.time() or q["acao"] != acao or q["cliente_id"] != cliente_id:
+            raise ValueError
+        return parametros(acao, q), assinar(q, dados["nonce"])
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise ValueError("cotação ausente, inválida ou expirada: peça uma nova cotação") from None

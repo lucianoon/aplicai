@@ -191,10 +191,13 @@ sequenceDiagram
     API->>Nucleo: projetar 30 dias + elegibilidade
     Nucleo-->>API: reserva R$ 9.700 · disponível R$ 28.550 · perfil válido · permitido
     API-->>App: card "Aplicar R$ 28.550"
-    Diego->>App: toca em Aplicar e Autorizar
-    App->>API: POST /api/executar/investimento (valor)
+    Diego->>App: toca em Aplicar
+    App->>API: POST /api/cotar/investimento (valor)
     API->>Nucleo: cotar (regras + limite da sobra + rendimento)
     Nucleo-->>API: cotação
+    API-->>App: valores + cotação assinada (5 min)
+    Diego->>App: confere os valores e autoriza
+    App->>API: POST /api/executar/investimento (cotação assinada)
     API->>API: assina autorização (HMAC, 60 s, uso único)
     API->>Banco: executar_autorizada(cotação, autorização)
     Banco->>Nucleo: verificar assinatura + recotar

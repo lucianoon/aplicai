@@ -62,6 +62,18 @@ def test_cotacao_bate_com_o_contrato(store):
     assert (cot["parcela"], cot["custo_total"]) == (contrato["parcela"], contrato["custo_total"])
 
 
+@pytest.mark.parametrize("n", [12, 18, 24])
+def test_parcelamento_respeita_o_teto_de_encargos(store, n):
+    """Lei 14.690/2023: juros e encargos não passam de 100% da dívida, na cotação e no contrato."""
+    divida = store.get_fatura("C001")["valor_em_aberto"]
+    cot = store.cotar_parcelamento("C001", n)
+    assert cot["custo_total"] <= 2 * divida
+    assert round(cot["parcela"] * n, 2) <= 2 * divida  # a soma das parcelas também
+    if n > 12:  # no teto, a diferença é só o arredondamento da parcela para baixo
+        assert cot["custo_total"] == pytest.approx(2 * divida, abs=0.01 * n)
+    assert store.parcelar_fatura("C001", n, "teto")["custo_total"] == cot["custo_total"]
+
+
 def test_parcelamento_fora_da_faixa(store):
     with pytest.raises(ValueError):
         store.parcelar_fatura("C001", 30, "k2")

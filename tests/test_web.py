@@ -87,9 +87,23 @@ def test_api_contas_e_diagnostico(cliente):
     assert dados["diagnostico"]["smart_card"]["tipo"] == "OPORTUNIDADE_CDB"
 
 
+def _cotar(cliente, operacao, **corpo):
+    res = cliente.post(f"/api/cotar/{operacao}", json=corpo)
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def _executar(cliente, operacao, cliente_id, token):
+    return cliente.post(f"/api/executar/{operacao}", json={"cliente_id": cliente_id, "cotacao_token": token})
+
+
 def test_api_execucoes_bancarias(cliente):
-    # Aplicação no CDB
-    res_inv = cliente.post("/api/executar/investimento", json={"cliente_id": "C004", "valor": 5000.0, "dias_permanencia": 30})
+    # Aplicação no CDB: cotar não movimenta nada
+    saldo = STORE.get_fluxo_previsto("C004")["saldo_atual"]
+    cotada = _cotar(cliente, "investimento", cliente_id="C004", valor=5000.0, dias_permanencia=30)
+    assert "R$ 5.000,00" in cotada["resumo"]
+    assert STORE.get_fluxo_previsto("C004")["saldo_atual"] == saldo
+    res_inv = _executar(cliente, "investimento", "C004", cotada["cotacao_token"])
     assert res_inv.status_code == 200
     body = res_inv.json()
     assert body["status"] == "sucesso"
@@ -97,14 +111,60 @@ def test_api_execucoes_bancarias(cliente):
     assert "autenticacao_digital" in body
 
     # Resgate parcial
-    res_resg = cliente.post("/api/executar/resgate", json={"cliente_id": "C004", "valor": 2000.0})
+    cotada = _cotar(cliente, "resgate", cliente_id="C004", valor=2000.0)
+    res_resg = _executar(cliente, "resgate", "C004", cotada["cotacao_token"])
     assert res_resg.status_code == 200
     assert res_resg.json()["saldo_investido_novo"] == 3000.0
 
     # Parcelamento C001
-    res_parc = cliente.post("/api/executar/parcelamento", json={"cliente_id": "C001", "n_parcelas": 3})
+    cotada = _cotar(cliente, "parcelamento", cliente_id="C001", n_parcelas=3)
+    res_parc = _executar(cliente, "parcelamento", "C001", cotada["cotacao_token"])
     assert res_parc.status_code == 200
     assert res_parc.json()["status"] == "sucesso"
+    assert res_parc.json()["recibo"]["custo_total"] == cotada["cotacao"]["custo_total"]
+
+
+def test_executar_exige_cotacao_aprovada(cliente):
+    saldo = STORE.get_fluxo_previsto("C004")["saldo_atual"]
+    # o pedido antigo, só com cliente e valor, não executa mais
+    assert cliente.post("/api/executar/investimento", json={"cliente_id": "C004", "valor": 5000.0}).status_code == 422
+    token = _cotar(cliente, "investimento", cliente_id="C004", valor=5000.0)["cotacao_token"]
+    adulterado = token.replace("5000.0", "9000.0")
+    assert adulterado != token
+    for operacao, cid, t in (
+        ("investimento", "C004", "forjada"),
+        ("investimento", "C004", "[]"),
+        ("investimento", "C004", adulterado),
+        ("investimento", "C001", token),   # cotação de outro cliente
+        ("resgate", "C004", token),        # cotação de outra operação
+    ):
+        res = _executar(cliente, operacao, cid, t)
+        assert res.status_code == 400 and "nova cotação" in res.json()["detail"]
+    assert STORE.get_fluxo_previsto("C004")["saldo_atual"] == saldo
+
+
+def test_cotacao_expira_e_nao_serve_como_capacidade(cliente, monkeypatch):
+    from copiloto_fatura import autorizacao
+
+    token = _cotar(cliente, "investimento", cliente_id="C004", valor=5000.0)["cotacao_token"]
+    with pytest.raises(ValueError):
+        STORE.executar_autorizada("aplicar_cdb", "C004", {"valor": 5000.0}, token)
+    agora = autorizacao.time.time()
+    monkeypatch.setattr(autorizacao.time, "time", lambda: agora + autorizacao.VALIDADE_COTACAO_S + 1)
+    assert _executar(cliente, "investimento", "C004", token).status_code == 400
+
+
+def test_mesma_cotacao_nao_executa_duas_vezes(cliente):
+    token = _cotar(cliente, "investimento", cliente_id="C004", valor=5000.0)["cotacao_token"]
+    primeira = _executar(cliente, "investimento", "C004", token).json()
+    segunda = _executar(cliente, "investimento", "C004", token).json()
+    assert segunda["recibo"]["replay"] is True
+    assert segunda["recibo"]["comprovante_id"] == primeira["recibo"]["comprovante_id"]
+    assert STORE.get_investimentos("C004")["cdb_liquidez_diaria"] == 5000.0
+
+
+def test_cotar_cliente_desconhecido(cliente):
+    assert cliente.post("/api/cotar/resgate", json={"cliente_id": "X999", "valor": 10.0}).status_code == 404
 
 
 def test_cliente_com_sobra_mas_sem_perfil_ve_card_de_perfil(cliente):
@@ -112,13 +172,13 @@ def test_cliente_com_sobra_mas_sem_perfil_ve_card_de_perfil(cliente):
     assert dados["regime"] == "oportunidade_liquidez"
     assert dados["elegivel_investimento"] is False
     assert dados["smart_card"]["tipo"] == "ATUALIZAR_PERFIL"
-    res = cliente.post("/api/executar/investimento", json={"cliente_id": "C005", "valor": 1000.0})
+    res = cliente.post("/api/cotar/investimento", json={"cliente_id": "C005", "valor": 1000.0})
     assert res.status_code == 400 and "PERFIL" in res.json()["detail"]
 
 
 def test_api_investimento_respeita_colchao(cliente):
     saldo = STORE.get_fluxo_previsto("C004")["saldo_atual"]
-    res = cliente.post("/api/executar/investimento", json={"cliente_id": "C004", "valor": saldo})
+    res = cliente.post("/api/cotar/investimento", json={"cliente_id": "C004", "valor": saldo})
     assert res.status_code == 400
     assert "capital livre" in res.json()["detail"]
     assert STORE.get_fluxo_previsto("C004")["saldo_atual"] == saldo
